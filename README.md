@@ -40,6 +40,16 @@ Sans ce fichier, le reporting reste exploitable mais le `project_name` sera remp
 
 ## Commandes
 
+Lancement interactif avec menu de choix :
+
+```powershell
+python backend/anthropic_costs.py
+```
+
+Le script propose alors :
+- le type de rapport
+- la periode : `90 derniers jours` ou plage personnalisee
+
 Diagnostic auth :
 
 ```powershell
@@ -56,6 +66,14 @@ Monitoring usage par cle API / projet :
 
 ```powershell
 python backend/anthropic_costs.py --mode=usage-by-api-key
+```
+
+Periode via ligne de commande :
+
+```powershell
+python backend/anthropic_costs.py --mode=cost --days=90
+python backend/anthropic_costs.py --mode=cost --start=2026-01-01 --end=2026-03-31
+python backend/anthropic_costs.py --mode=usage-by-api-key --days=30
 ```
 
 ## Sorties

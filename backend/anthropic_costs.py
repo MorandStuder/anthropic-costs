@@ -2,6 +2,7 @@ import logging
 import os
 import sys
 from time import sleep
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -45,21 +46,6 @@ HEADERS: dict[str, str] = {
     "x-api-key": API_KEY,
 }
 
-COST_PARAMS: list[tuple[str, str]] = [
-    ("starting_at", "2026-04-01T00:00:00Z"),
-    ("ending_at", "2026-04-10T00:00:00Z"),
-    ("bucket_width", "1d"),
-    ("group_by[]", "description"),
-]
-
-USAGE_PARAMS: list[tuple[str, str]] = [
-    ("starting_at", "2026-04-01T00:00:00Z"),
-    ("ending_at", "2026-04-10T00:00:00Z"),
-    ("bucket_width", "1d"),
-    ("group_by[]", "api_key_id"),
-    ("group_by[]", "model"),
-]
-
 DETAIL_CSV_PATH = OUTPUT_DIR / "anthropic_costs_detail.csv"
 DAILY_CSV_PATH = OUTPUT_DIR / "anthropic_costs_daily.csv"
 MODEL_CSV_PATH = OUTPUT_DIR / "anthropic_costs_by_model.csv"
@@ -74,6 +60,9 @@ USAGE_PROJECT_PLOT_PATH = OUTPUT_DIR / "anthropic_usage_by_project.png"
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
 LOGGER = logging.getLogger("anthropic_costs")
+
+
+DEFAULT_LOOKBACK_DAYS = 90
 
 
 def mask_secret(value: str, visible: int = 8) -> str:
@@ -115,12 +104,139 @@ def debug_key_format() -> None:
     print("Cle masquee :", mask_secret(API_KEY, visible=14))
 
 
+def prompt_mode_selection() -> str:
+    """Affiche un menu interactif de selection du mode."""
+    options = {
+        "1": "cost",
+        "2": "usage-by-api-key",
+        "3": "debug-auth",
+    }
+
+    print("\n=== Choix du rapport ===")
+    print("1. Monitoring cout")
+    print("2. Monitoring usage par cle API / projet")
+    print("3. Diagnostic auth")
+
+    while True:
+        choice = input("Votre choix [1-3] : ").strip()
+        if choice in options:
+            return options[choice]
+        print("Choix invalide. Saisissez 1, 2 ou 3.")
+
+
+def format_api_datetime(day: date) -> str:
+    """Formate une date en datetime UTC compatible avec l'API."""
+    return datetime.combine(day, datetime.min.time(), tzinfo=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def format_period_label(start_date: date, end_date_exclusive: date) -> str:
+    """Retourne un libelle de periode lisible en conservant une fin inclusive."""
+    return f"{start_date.isoformat()} -> {(end_date_exclusive - timedelta(days=1)).isoformat()}"
+
+
+def parse_iso_date(value: str) -> date:
+    """Parse une date YYYY-MM-DD."""
+    try:
+        return date.fromisoformat(value)
+    except ValueError as exc:
+        raise SystemExit(f"Date invalide : {value}. Utilisez le format YYYY-MM-DD.") from exc
+
+
+def prompt_period_selection() -> tuple[date, date]:
+    """Affiche un menu de periode et retourne [start_date, end_date_exclusive]."""
+    today_utc = datetime.now(timezone.utc).date()
+    default_start = today_utc - timedelta(days=DEFAULT_LOOKBACK_DAYS)
+    default_end = today_utc + timedelta(days=1)
+
+    print("\n=== Choix de la periode ===")
+    print(f"1. {DEFAULT_LOOKBACK_DAYS} derniers jours")
+    print("2. Periode personnalisee")
+
+    while True:
+        choice = input("Votre choix [1-2] : ").strip()
+        if choice == "1":
+            return default_start, default_end
+        if choice == "2":
+            start_value = input("Date de debut (YYYY-MM-DD) : ").strip()
+            end_value = input("Date de fin incluse (YYYY-MM-DD) : ").strip()
+            start_date = parse_iso_date(start_value)
+            end_date_inclusive = parse_iso_date(end_value)
+            if end_date_inclusive < start_date:
+                print("La date de fin doit etre superieure ou egale a la date de debut.")
+                continue
+            return start_date, end_date_inclusive + timedelta(days=1)
+        print("Choix invalide. Saisissez 1 ou 2.")
+
+
+def get_period() -> tuple[date, date]:
+    """Retourne la periode d'execution [start_date, end_date_exclusive]."""
+    start_value: str | None = None
+    end_value: str | None = None
+    days_value: str | None = None
+
+    for arg in sys.argv[1:]:
+        if arg.startswith("--start="):
+            start_value = arg.split("=", 1)[1].strip()
+        elif arg.startswith("--end="):
+            end_value = arg.split("=", 1)[1].strip()
+        elif arg.startswith("--days="):
+            days_value = arg.split("=", 1)[1].strip()
+
+    today_utc = datetime.now(timezone.utc).date()
+
+    if days_value is not None:
+        try:
+            lookback_days = int(days_value)
+        except ValueError as exc:
+            raise SystemExit("--days doit etre un entier positif.") from exc
+        if lookback_days <= 0:
+            raise SystemExit("--days doit etre un entier positif.")
+        return today_utc - timedelta(days=lookback_days), today_utc + timedelta(days=1)
+
+    if start_value or end_value:
+        if not (start_value and end_value):
+            raise SystemExit("Utilisez --start et --end ensemble.")
+        start_date = parse_iso_date(start_value)
+        end_date_inclusive = parse_iso_date(end_value)
+        if end_date_inclusive < start_date:
+            raise SystemExit("La date de fin doit etre superieure ou egale a la date de debut.")
+        return start_date, end_date_inclusive + timedelta(days=1)
+
+    if len(sys.argv) > 1:
+        return today_utc - timedelta(days=DEFAULT_LOOKBACK_DAYS), today_utc + timedelta(days=1)
+
+    return prompt_period_selection()
+
+
+def build_cost_params(start_date: date, end_date_exclusive: date) -> list[tuple[str, str]]:
+    """Construit les parametres de l'API de cout."""
+    return [
+        ("starting_at", format_api_datetime(start_date)),
+        ("ending_at", format_api_datetime(end_date_exclusive)),
+        ("bucket_width", "1d"),
+        ("group_by[]", "description"),
+    ]
+
+
+def build_usage_params(start_date: date, end_date_exclusive: date) -> list[tuple[str, str]]:
+    """Construit les parametres de l'API d'usage."""
+    return [
+        ("starting_at", format_api_datetime(start_date)),
+        ("ending_at", format_api_datetime(end_date_exclusive)),
+        ("bucket_width", "1d"),
+        ("group_by[]", "api_key_id"),
+        ("group_by[]", "model"),
+    ]
+
+
 def get_mode() -> str:
     """Retourne le mode d'execution souhaite."""
     for arg in sys.argv[1:]:
         if arg.startswith("--mode="):
             return arg.split("=", 1)[1].strip().lower()
-    return "cost"
+        if arg == "--debug-auth":
+            return "debug-auth"
+    return prompt_mode_selection()
 
 
 def validate_admin_access() -> None:
@@ -157,14 +273,23 @@ def validate_admin_access() -> None:
 
 def run_auth_diagnostic() -> None:
     """Execute un diagnostic simple du flux d'authentification."""
+    start_date, end_date_exclusive = get_period()
     debug_key_format()
     print("\n=== Test organisation ===")
     validate_admin_access()
     print("\n=== Test cost_report ===")
-    fetch_paginated_data(COST_REPORT_URL, COST_PARAMS, "cost_report")
+    fetch_paginated_data(
+        COST_REPORT_URL,
+        build_cost_params(start_date, end_date_exclusive),
+        "cost_report",
+    )
     print("Acces cost_report valide.")
     print("\n=== Test usage_report/messages ===")
-    fetch_paginated_data(USAGE_REPORT_URL, USAGE_PARAMS, "usage_report/messages")
+    fetch_paginated_data(
+        USAGE_REPORT_URL,
+        build_usage_params(start_date, end_date_exclusive),
+        "usage_report/messages",
+    )
     print("Acces usage_report/messages valide.")
 
 
@@ -238,12 +363,19 @@ def fetch_paginated_data(
     return payloads
 
 
-def fetch_cost_data() -> pd.DataFrame:
+def fetch_cost_data(start_date: date, end_date_exclusive: date) -> pd.DataFrame:
     """Recupere toutes les pages de couts et retourne un DataFrame detaille."""
-    LOGGER.info("Debut de la collecte des couts Anthropic")
+    LOGGER.info(
+        "Debut de la collecte des couts Anthropic sur la periode %s",
+        format_period_label(start_date, end_date_exclusive),
+    )
     all_rows: list[dict[str, Any]] = []
 
-    for payload in fetch_paginated_data(COST_REPORT_URL, COST_PARAMS, "cost_report"):
+    for payload in fetch_paginated_data(
+        COST_REPORT_URL,
+        build_cost_params(start_date, end_date_exclusive),
+        "cost_report",
+    ):
         for bucket in payload.get("data", []):
             for result in bucket.get("results", []):
                 amount_usd = float(result.get("amount", 0.0)) / 100.0
@@ -447,12 +579,19 @@ def load_project_mapping() -> pd.DataFrame:
     return mapping
 
 
-def fetch_usage_by_api_key_data() -> pd.DataFrame:
+def fetch_usage_by_api_key_data(start_date: date, end_date_exclusive: date) -> pd.DataFrame:
     """Recupere l'usage des messages groupe par api_key_id et modele."""
-    LOGGER.info("Debut de la collecte usage_report/messages par api_key_id")
+    LOGGER.info(
+        "Debut de la collecte usage_report/messages par api_key_id sur la periode %s",
+        format_period_label(start_date, end_date_exclusive),
+    )
     all_rows: list[dict[str, Any]] = []
 
-    for payload in fetch_paginated_data(USAGE_REPORT_URL, USAGE_PARAMS, "usage_report/messages"):
+    for payload in fetch_paginated_data(
+        USAGE_REPORT_URL,
+        build_usage_params(start_date, end_date_exclusive),
+        "usage_report/messages",
+    ):
         for bucket in payload.get("data", []):
             for result in bucket.get("results", []):
                 uncached_input_tokens = coerce_int(result.get("uncached_input_tokens", 0))
@@ -637,18 +776,18 @@ def print_usage_by_api_key_summary(outputs: dict[str, pd.DataFrame]) -> None:
     print(top_projects.to_string(index=False))
 
 
-def run_cost_mode() -> None:
+def run_cost_mode(start_date: date, end_date_exclusive: date) -> None:
     """Execute le pipeline historique de monitoring cout."""
-    detail_df = fetch_cost_data()
+    detail_df = fetch_cost_data(start_date, end_date_exclusive)
     outputs = process_cost_data(detail_df)
     export_cost_data(outputs)
     plot_cost_data(outputs)
     print_cost_summary(outputs)
 
 
-def run_usage_by_api_key_mode() -> None:
+def run_usage_by_api_key_mode(start_date: date, end_date_exclusive: date) -> None:
     """Execute le pipeline de monitoring usage par cle API/projet."""
-    usage_df = fetch_usage_by_api_key_data()
+    usage_df = fetch_usage_by_api_key_data(start_date, end_date_exclusive)
     outputs = process_usage_by_api_key_data(usage_df)
     export_usage_by_api_key_data(outputs)
     plot_usage_by_api_key_data(outputs)
@@ -657,20 +796,22 @@ def run_usage_by_api_key_mode() -> None:
 
 def main() -> None:
     """Point d'entree principal : collecte, analyse, exporte et trace les rapports."""
-    if "--debug-auth" in sys.argv:
+    mode = get_mode()
+
+    if mode == "debug-auth":
         run_auth_diagnostic()
         return
 
-    mode = get_mode()
+    start_date, end_date_exclusive = get_period()
     LOGGER.info("Cle Admin chargee : %s", mask_secret(API_KEY, visible=16))
     validate_admin_access()
 
     if mode == "cost":
-        run_cost_mode()
+        run_cost_mode(start_date, end_date_exclusive)
         return
 
     if mode == "usage-by-api-key":
-        run_usage_by_api_key_mode()
+        run_usage_by_api_key_mode(start_date, end_date_exclusive)
         return
 
     raise SystemExit(
