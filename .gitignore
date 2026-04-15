@@ -4,6 +4,9 @@
 
 # Sorties CSV
 *.csv
+*.png
+!api_key_projects.example.csv
+api_key_projects.csv
 
 # Python
 __pycache__/
